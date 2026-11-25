@@ -1,0 +1,22 @@
+{
+  "name": "webhook-sms-relay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Receives webhooks and relays them as SMS alerts through Amazon SNS",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "@aws-sdk/client-sns": "^3.1177.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "typescript": "^7.0.2"
+  }
+}
