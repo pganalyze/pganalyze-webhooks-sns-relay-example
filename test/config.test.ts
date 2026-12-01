@@ -21,7 +21,7 @@ describe("loadConfig", () => {
       port: 8080,
       webhookPath: "/webhook",
       maxBodyBytes: 262144,
-      signingSecret: Buffer.from("change-me"),
+      signingSecret: "whsec_Y2hhbmdlLW1l",
       targets: [{ phoneNumber: "+14155550123" }],
       smsType: "Transactional",
       senderId: undefined,
@@ -55,9 +55,7 @@ describe("loadConfig", () => {
     assert.deepEqual(problemsFor({ ...minimal, WEBHOOK_SIGNING_SECRET: " " }), ["WEBHOOK_SIGNING_SECRET is required"]);
   });
 
-  it("decodes the signing secret with or without its whsec_ prefix", () => {
-    const unprefixed = loadConfig({ ...minimal, WEBHOOK_SIGNING_SECRET: "Y2hhbmdlLW1l" });
-    assert.deepEqual(unprefixed.signingSecret, Buffer.from("change-me"));
+  it("rejects a signing secret that isn't base64", () => {
     assert.deepEqual(problemsFor({ ...minimal, WEBHOOK_SIGNING_SECRET: "whsec_not base64!" }), [
       'WEBHOOK_SIGNING_SECRET must be base64, optionally prefixed with "whsec_"',
     ]);

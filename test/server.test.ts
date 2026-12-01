@@ -91,6 +91,14 @@ describe("webhook server", () => {
     assert.deepEqual(sent, []);
   });
 
+  it("accepts requests signed with both the old and new secret during rotation", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const headers = signedHeaders(triggered, signingKey, now);
+    const signatures = [signedHeaders(triggered, otherKey, now), headers].map((h) => h["webhook-signature"]);
+    const res = await post(triggered, { ...headers, "webhook-signature": signatures.join(" ") });
+    assert.equal(res.status, 200);
+  });
+
   it("answers 400 for payloads it can't text, so pganalyze doesn't retry", async () => {
     const res = await post(JSON.stringify({ type: "issue.triggered", data: {} }));
     assert.equal(res.status, 400);

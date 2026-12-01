@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { verifySignature } from "./auth.ts";
+import { Webhook, WebhookVerificationError } from "standardwebhooks";
 import type { Config, SmsTarget } from "./config.ts";
 import { interpretEvent } from "./pganalyze.ts";
 
@@ -11,8 +11,9 @@ export type Logger = Pick<Console, "info" | "error">;
 class PayloadTooLargeError extends Error {}
 
 export function createWebhookServer(config: Config, sendSms: SendSms, logger: Logger = console): Server {
+  const webhook = new Webhook(config.signingSecret);
   return createServer((req, res) => {
-    handle(req, res, config, sendSms, logger).catch((error: unknown) => {
+    handle(req, res, config, webhook, sendSms, logger).catch((error: unknown) => {
       logger.error("Unhandled error while processing request:", error);
       if (res.headersSent) {
         res.destroy();
@@ -27,6 +28,7 @@ async function handle(
   req: IncomingMessage,
   res: ServerResponse,
   config: Config,
+  webhook: Webhook,
   sendSms: SendSms,
   logger: Logger,
 ): Promise<void> {
@@ -55,18 +57,18 @@ async function handle(
     return respond(res, 413, { error: `body exceeds ${config.maxBodyBytes} bytes` });
   }
 
-  const webhookId = header(req, "webhook-id");
-  const signed = verifySignature(
-    config.signingSecret,
-    { id: webhookId, timestamp: header(req, "webhook-timestamp"), signature: header(req, "webhook-signature") },
-    body,
-  );
-  if (!signed) {
-    return respond(res, 401, { error: "invalid webhook signature" });
+  try {
+    // Node joins repeated headers other than set-cookie into one string, and
+    // verify() treats absent ones as missing.
+    webhook.verify(body, req.headers as Record<string, string>, { jsonParse: false });
+  } catch (error) {
+    if (!(error instanceof WebhookVerificationError)) throw error;
+    // pganalyze's delivery log shows this, which tells a stale clock from a wrong secret.
+    return respond(res, 401, { error: `invalid webhook signature: ${error.message}` });
   }
 
   // pganalyze keeps webhook-id the same across retries, so it ties log lines to its delivery log.
-  const event = `event ${webhookId}`;
+  const event = `event ${header(req, "webhook-id")}`;
   const outcome = interpretEvent(body);
   if (outcome.kind === "invalid") {
     // A 4xx tells pganalyze not to retry a payload that will never parse.

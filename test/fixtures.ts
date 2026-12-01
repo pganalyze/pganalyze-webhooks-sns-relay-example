@@ -1,6 +1,9 @@
 import { createHmac } from "node:crypto";
 
-/** Headers that sign `body` with `secret` the way pganalyze does. */
+/**
+ * Headers that sign `body` with `secret` the way pganalyze does. Built without
+ * standardwebhooks so the tests don't check the library against itself.
+ */
 export function signedHeaders(body: string, secret: Buffer, timestamp = Math.floor(Date.now() / 1000)) {
   const id = "0193a6c4-5e1f-7c2a-9b3d-4f8e2a1c6d70";
   const signature = createHmac("sha256", secret).update(`${id}.${timestamp}.${body}`).digest("base64");
