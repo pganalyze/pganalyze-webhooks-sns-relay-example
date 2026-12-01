@@ -14,7 +14,7 @@ Requires Node.js 22.18 or newer, which runs the TypeScript sources directly.
 ```sh
 npm install
 AWS_REGION=us-east-1 \
-WEBHOOK_BEARER_TOKEN=change-me \
+WEBHOOK_SIGNING_SECRET=whsec_Y2hhbmdlLW1l \
 SMS_PHONE_NUMBERS=+14155550123 \
 npm start
 ```
@@ -28,7 +28,7 @@ npm start
 | `ping` (sent by "Test and Add") | No |
 
 The message has no event type in it, so it only goes out for events that need
-attention. Other events still need a valid token and get a 200 response.
+attention. Other events still need a valid signature and get a 200 response.
 Which issues and severities reach the webhook is set by your pganalyze alert
 rules.
 
@@ -39,7 +39,7 @@ startup and lists every problem before exiting.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `WEBHOOK_BEARER_TOKEN` | required | Every request must send `Authorization: Bearer <token>`. |
+| `WEBHOOK_SIGNING_SECRET` | required | pganalyze's webhook signing secret, e.g. `whsec_...`. Requests not signed with it are rejected. |
 | `SMS_PHONE_NUMBERS` | | Comma-separated E.164 numbers to text directly, e.g. `+14155550123,+442071838750`. |
 | `SNS_TOPIC_ARN` | | SNS topic to publish to; its SMS subscribers receive the alert. |
 | `SMS_TYPE` | `Transactional` | `Transactional` (delivery-optimized) or `Promotional` (cost-optimized). |
@@ -62,14 +62,20 @@ pganalyze only delivers to HTTPS URLs that resolve to a public address. This
 server speaks plain HTTP, so run it behind a load balancer or reverse proxy that
 terminates TLS.
 
-In pganalyze's Webhooks panel, add a webhook with:
+pganalyze signs every request following [Standard
+Webhooks](https://www.standardwebhooks.com/). Copy the **Signing secret** from
+pganalyze's Webhooks panel into `WEBHOOK_SIGNING_SECRET` and start the server.
+It rejects requests whose signature doesn't match, or whose `webhook-timestamp`
+is more than 5 minutes from its own clock, so keep the clock synchronized.
 
-- **URL**: the public HTTPS URL that routes to `WEBHOOK_PATH`, e.g.
-  `https://alerts.example.com/webhook`
-- **Request header**: `Authorization` with value `Bearer <WEBHOOK_BEARER_TOKEN>`
+Then add a webhook with the public HTTPS URL that routes to `WEBHOOK_PATH`, e.g.
+`https://alerts.example.com/webhook`. "Test and Add" sends a `ping`, which
+passes once the signature verifies. Then add the webhook as a destination on
+the alert rules that should page by SMS.
 
-"Test and Add" sends a `ping`, which passes once the token matches. Then add
-the webhook as a destination on the alert rules that should page by SMS.
+The signing secret is shared by every webhook in the pganalyze organization.
+When it's rotated, pganalyze signs with both the old and new secret for 7 days,
+so update `WEBHOOK_SIGNING_SECRET` within that window.
 
 ## Responses
 
@@ -77,7 +83,7 @@ the webhook as a destination on the alert rules that should page by SMS.
 | --- | --- |
 | 200 | SNS accepted the SMS for every target (`{"sent": n}`), or the event doesn't send one (`{"sent": 0, "ignored": "<type>"}`). |
 | 400 | The body isn't JSON, or an alerting event has no `data.issue.description`. pganalyze doesn't retry these. |
-| 401 | Missing or wrong bearer token. |
+| 401 | Missing or invalid signature, or a `webhook-timestamp` more than 5 minutes off. |
 | 404 / 405 | Wrong path, or not a `POST`. |
 | 413 | Body larger than `MAX_BODY_BYTES`. |
 | 502 | SNS rejected at least one publish. pganalyze retries, up to 7 attempts over about 4 hours, and each retry texts every target again, including those that already received the SMS. |
@@ -90,10 +96,17 @@ pganalyze's delivery log.
 
 ## Testing a request
 
+Sign the request with the server's `WEBHOOK_SIGNING_SECRET`:
+
 ```sh
+SECRET=whsec_Y2hhbmdlLW1l
+BODY='{"type":"issue.triggered","data":{"issue":{"description":"Slow queries on prod-db","url":"https://app.pganalyze.com/databases/678/checks/queries/slowness/12345"}}}'
+ID=msg_test TS=$(date +%s)
+KEY=$(printf %s "${SECRET#whsec_}" | base64 -d | od -An -v -tx1 | tr -d ' \n')
+SIG=$(printf %s "$ID.$TS.$BODY" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$KEY" -binary | base64)
 curl -X POST localhost:8080/webhook \
-  -H 'Authorization: Bearer change-me' \
-  --data-binary '{"type":"issue.triggered","data":{"issue":{"description":"Slow queries on prod-db","url":"https://app.pganalyze.com/databases/678/checks/queries/slowness/12345"}}}'
+  -H "webhook-id: $ID" -H "webhook-timestamp: $TS" -H "webhook-signature: v1,$SIG" \
+  --data-binary "$BODY"
 ```
 
 ## AWS setup

@@ -1,14 +1,33 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 
-/** Checks an `Authorization: Bearer <token>` header value. */
-export function verifyBearerToken(header: string | undefined, token: string): boolean {
-  const presented = header?.match(/^Bearer\s+(\S+)\s*$/i)?.[1];
-  if (presented === undefined) return false;
-  // Comparing digests keeps timingSafeEqual's equal-length requirement from
-  // leaking the token's length.
-  return timingSafeEqual(sha256(presented), sha256(token));
+// The tolerance Standard Webhooks libraries use. It bounds how long a captured
+// request can be replayed, and needs the server's clock to be roughly right.
+const TIMESTAMP_TOLERANCE_SECONDS = 5 * 60;
+
+export interface SignatureHeaders {
+  id: string | undefined;
+  timestamp: string | undefined;
+  signature: string | undefined;
 }
 
-function sha256(value: string): Buffer {
-  return createHash("sha256").update(value).digest();
+/**
+ * Checks a request signed per Standard Webhooks (https://www.standardwebhooks.com/):
+ * an HMAC-SHA256 of the message ID, timestamp and body.
+ */
+export function verifySignature(
+  secret: Buffer,
+  { id, timestamp, signature }: SignatureHeaders,
+  body: Buffer,
+  nowSeconds = Date.now() / 1000,
+): boolean {
+  if (!id || !timestamp || !signature || !/^\d+$/.test(timestamp)) return false;
+  if (Math.abs(nowSeconds - Number(timestamp)) > TIMESTAMP_TOLERANCE_SECONDS) return false;
+
+  const expected = createHmac("sha256", secret).update(`${id}.${timestamp}.`).update(body).digest();
+  // The header lists several signatures while the sender is rotating its secret.
+  return signature.split(" ").some((entry) => {
+    if (!entry.startsWith("v1,")) return false;
+    const presented = Buffer.from(entry.slice("v1,".length), "base64");
+    return presented.length === expected.length && timingSafeEqual(presented, expected);
+  });
 }

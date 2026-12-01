@@ -7,7 +7,7 @@ export interface Config {
   port: number;
   webhookPath: string;
   maxBodyBytes: number;
-  bearerToken: string;
+  signingSecret: Buffer;
   targets: SmsTarget[];
   smsType: SmsType;
   senderId?: string;
@@ -27,6 +27,8 @@ export class ConfigError extends Error {
 const E164 = /^\+[1-9]\d{1,14}$/;
 const SNS_TOPIC_ARN = /^arn:aws[\w-]*:sns:[\w-]+:\d{12}:[\w-]+$/;
 const SMS_TYPES: readonly SmsType[] = ["Transactional", "Promotional"];
+// Standard Webhooks secrets are base64, optionally prefixed with "whsec_".
+const SIGNING_SECRET = /^(?:whsec_)?([A-Za-z0-9+/]+={0,2})$/;
 
 /** Reads and validates configuration, reporting every problem at once. */
 export function loadConfig(env: NodeJS.ProcessEnv): Config {
@@ -44,10 +46,14 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     return value;
   };
 
-  const bearerToken = get("WEBHOOK_BEARER_TOKEN");
-  if (!bearerToken) {
+  const rawSigningSecret = get("WEBHOOK_SIGNING_SECRET");
+  const signingSecret = rawSigningSecret?.match(SIGNING_SECRET)?.[1];
+  if (!rawSigningSecret) {
     // Without authentication anyone who finds the URL can send SMS at your expense.
-    problems.push("WEBHOOK_BEARER_TOKEN is required");
+    problems.push("WEBHOOK_SIGNING_SECRET is required");
+  } else if (!signingSecret) {
+    // A mangled secret would otherwise only show up as every request failing verification.
+    problems.push('WEBHOOK_SIGNING_SECRET must be base64, optionally prefixed with "whsec_"');
   }
 
   const phoneNumbers = (get("SMS_PHONE_NUMBERS") ?? "")
@@ -79,13 +85,13 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
   const port = integer("PORT", 8080, 0, 65535);
   const maxBodyBytes = integer("MAX_BODY_BYTES", 256 * 1024, 1, 10 * 1024 * 1024);
 
-  if (problems.length > 0 || !bearerToken) throw new ConfigError(problems);
+  if (problems.length > 0 || !signingSecret) throw new ConfigError(problems);
   return {
     host: get("HOST") ?? "0.0.0.0",
     port,
     webhookPath,
     maxBodyBytes,
-    bearerToken,
+    signingSecret: Buffer.from(signingSecret, "base64"),
     targets: [
       ...phoneNumbers.map((phoneNumber) => ({ phoneNumber })),
       ...(topicArn ? [{ topicArn }] : []),

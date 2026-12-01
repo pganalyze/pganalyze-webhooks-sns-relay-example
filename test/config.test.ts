@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ConfigError, loadConfig } from "../src/config.ts";
 
-const minimal = { WEBHOOK_BEARER_TOKEN: "token", SMS_PHONE_NUMBERS: "+14155550123" };
+const minimal = { WEBHOOK_SIGNING_SECRET: "whsec_Y2hhbmdlLW1l", SMS_PHONE_NUMBERS: "+14155550123" };
 
 function problemsFor(env: NodeJS.ProcessEnv): string[] {
   try {
@@ -21,7 +21,7 @@ describe("loadConfig", () => {
       port: 8080,
       webhookPath: "/webhook",
       maxBodyBytes: 262144,
-      bearerToken: "token",
+      signingSecret: Buffer.from("change-me"),
       targets: [{ phoneNumber: "+14155550123" }],
       smsType: "Transactional",
       senderId: undefined,
@@ -44,7 +44,7 @@ describe("loadConfig", () => {
 
   it("accepts a topic without phone numbers", () => {
     const config = loadConfig({
-      WEBHOOK_BEARER_TOKEN: "token",
+      WEBHOOK_SIGNING_SECRET: "whsec_Y2hhbmdlLW1l",
       SNS_TOPIC_ARN: "arn:aws:sns:us-east-1:123456789012:alerts",
     });
     assert.deepEqual(config.targets, [{ topicArn: "arn:aws:sns:us-east-1:123456789012:alerts" }]);
@@ -52,12 +52,20 @@ describe("loadConfig", () => {
 
   it("treats blank values as unset", () => {
     assert.equal(loadConfig({ ...minimal, PORT: "  " }).port, 8080);
-    assert.deepEqual(problemsFor({ ...minimal, WEBHOOK_BEARER_TOKEN: " " }), ["WEBHOOK_BEARER_TOKEN is required"]);
+    assert.deepEqual(problemsFor({ ...minimal, WEBHOOK_SIGNING_SECRET: " " }), ["WEBHOOK_SIGNING_SECRET is required"]);
   });
 
-  it("requires a bearer token and a target", () => {
+  it("decodes the signing secret with or without its whsec_ prefix", () => {
+    const unprefixed = loadConfig({ ...minimal, WEBHOOK_SIGNING_SECRET: "Y2hhbmdlLW1l" });
+    assert.deepEqual(unprefixed.signingSecret, Buffer.from("change-me"));
+    assert.deepEqual(problemsFor({ ...minimal, WEBHOOK_SIGNING_SECRET: "whsec_not base64!" }), [
+      'WEBHOOK_SIGNING_SECRET must be base64, optionally prefixed with "whsec_"',
+    ]);
+  });
+
+  it("requires a signing secret and a target", () => {
     assert.deepEqual(problemsFor({}), [
-      "WEBHOOK_BEARER_TOKEN is required",
+      "WEBHOOK_SIGNING_SECRET is required",
       "set SMS_PHONE_NUMBERS and/or SNS_TOPIC_ARN",
     ]);
   });

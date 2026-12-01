@@ -4,10 +4,13 @@ import type { AddressInfo } from "node:net";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { loadConfig, type SmsTarget } from "../src/config.ts";
 import { createWebhookServer, type Logger, type SendSms } from "../src/server.ts";
-import { pganalyzeEvent } from "./fixtures.ts";
+import { pganalyzeEvent, signedHeaders } from "./fixtures.ts";
 
 const silent: Logger = { info: () => {}, error: () => {} };
-const auth = { authorization: "Bearer s3cret" };
+const signingSecret = "whsec_Y2hhbmdlLW1l";
+const signingKey = Buffer.from("change-me");
+const otherKey = Buffer.from("some other secret");
+const signedPost = (body: string) => ({ method: "POST", body, headers: signedHeaders(body, signingKey) });
 const triggered = JSON.stringify(pganalyzeEvent("issue.triggered"));
 const expectedSms = "Slow queries on prod-db\nhttps://app.pganalyze.com/databases/678/checks/queries/slowness/12345";
 
@@ -18,7 +21,7 @@ interface Sent {
 
 async function startServer(env: NodeJS.ProcessEnv, sendSms: SendSms) {
   const server = createWebhookServer(
-    loadConfig({ PORT: "0", WEBHOOK_BEARER_TOKEN: "s3cret", ...env }),
+    loadConfig({ PORT: "0", WEBHOOK_SIGNING_SECRET: signingSecret, ...env }),
     sendSms,
     silent,
   );
@@ -52,7 +55,7 @@ describe("webhook server", () => {
     sent.length = 0;
   });
 
-  const post = (body: string, headers: Record<string, string> = auth) =>
+  const post = (body: string, headers: Record<string, string> = signedHeaders(body, signingKey)) =>
     fetch(`${baseUrl}/webhook`, { method: "POST", body, headers });
 
   it("texts the issue description and link to every target", async () => {
@@ -72,16 +75,19 @@ describe("webhook server", () => {
     assert.deepEqual(sent, []);
   });
 
-  it("passes pganalyze's test ping only with the right token", async () => {
+  it("passes pganalyze's test ping only with a valid signature", async () => {
     const ping = JSON.stringify({ type: "ping" });
     assert.equal((await post(ping)).status, 200);
-    assert.equal((await post(ping, { authorization: "Bearer nope" })).status, 401);
+    assert.equal((await post(ping, signedHeaders(ping, otherKey))).status, 401);
     assert.deepEqual(sent, []);
   });
 
-  it("rejects a missing or wrong token without texting", async () => {
+  it("rejects a missing, wrong or stale signature without texting", async () => {
+    const tenMinutesAgo = Math.floor(Date.now() / 1000) - 600;
     assert.equal((await post(triggered, {})).status, 401);
-    assert.equal((await post(triggered, { authorization: "Bearer nope" })).status, 401);
+    assert.equal((await post(triggered, signedHeaders(triggered, otherKey))).status, 401);
+    assert.equal((await post(triggered, signedHeaders("{}", signingKey))).status, 401);
+    assert.equal((await post(triggered, signedHeaders(triggered, signingKey, tenMinutesAgo))).status, 401);
     assert.deepEqual(sent, []);
   });
 
@@ -96,7 +102,7 @@ describe("webhook server", () => {
   it("rejects bodies over MAX_BODY_BYTES", async () => {
     // fetch() aborts the upload when the server answers early and closes, so use a raw request.
     const status = await new Promise<number | undefined>((resolve, reject) => {
-      const req = request(`${baseUrl}/webhook`, { method: "POST", headers: auth });
+      const req = request(`${baseUrl}/webhook`, { method: "POST" });
       req.on("response", (res) => {
         res.resume();
         resolve(res.statusCode);
@@ -109,7 +115,7 @@ describe("webhook server", () => {
   });
 
   it("ignores query strings when matching the path", async () => {
-    const res = await fetch(`${baseUrl}/webhook?source=test`, { method: "POST", body: triggered, headers: auth });
+    const res = await fetch(`${baseUrl}/webhook?source=test`, signedPost(triggered));
     assert.equal(res.status, 200);
   });
 
@@ -138,7 +144,7 @@ describe("webhook server when SNS fails", () => {
       },
     );
     try {
-      const res = await fetch(`${baseUrl}/webhook`, { method: "POST", body: triggered, headers: auth });
+      const res = await fetch(`${baseUrl}/webhook`, signedPost(triggered));
       assert.equal(res.status, 502);
       assert.deepEqual(await res.json(), { error: "failed to send SMS", sent: 1, failed: 1 });
       assert.deepEqual(attempted, ["+14155550123", "+14155550124"]);

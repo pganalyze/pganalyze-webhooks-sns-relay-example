@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { verifyBearerToken } from "./auth.ts";
+import { verifySignature } from "./auth.ts";
 import type { Config, SmsTarget } from "./config.ts";
 import { interpretEvent } from "./pganalyze.ts";
 
@@ -43,11 +43,8 @@ async function handle(
     return respond(res, 405, { error: "method not allowed" });
   }
 
-  // Checked before reading the body so unauthenticated senders can't make us buffer it.
-  if (!verifyBearerToken(header(req, "authorization"), config.bearerToken)) {
-    return respond(res, 401, { error: "invalid bearer token" });
-  }
-
+  // The signature covers the body, so it can only be checked after reading the
+  // body; MAX_BODY_BYTES caps what an unsigned request can make us buffer.
   let body: Buffer;
   try {
     body = await readBody(req, config.maxBodyBytes);
@@ -58,8 +55,18 @@ async function handle(
     return respond(res, 413, { error: `body exceeds ${config.maxBodyBytes} bytes` });
   }
 
+  const webhookId = header(req, "webhook-id");
+  const signed = verifySignature(
+    config.signingSecret,
+    { id: webhookId, timestamp: header(req, "webhook-timestamp"), signature: header(req, "webhook-signature") },
+    body,
+  );
+  if (!signed) {
+    return respond(res, 401, { error: "invalid webhook signature" });
+  }
+
   // pganalyze keeps webhook-id the same across retries, so it ties log lines to its delivery log.
-  const event = `event ${header(req, "webhook-id") ?? "(no webhook-id)"}`;
+  const event = `event ${webhookId}`;
   const outcome = interpretEvent(body);
   if (outcome.kind === "invalid") {
     // A 4xx tells pganalyze not to retry a payload that will never parse.
