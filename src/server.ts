@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { verifyBearerToken, verifyHmacSignature } from "./auth.ts";
+import { verifyBearerToken } from "./auth.ts";
 import type { Config, SmsTarget } from "./config.ts";
-import { parsePayload, renderTemplate, truncateSms } from "./message.ts";
+import { interpretEvent } from "./pganalyze.ts";
 
 /** Sends one SMS and resolves to the provider's message ID. */
 export type SendSms = (target: SmsTarget, message: string) => Promise<string>;
@@ -44,7 +44,7 @@ async function handle(
   }
 
   // Checked before reading the body so unauthenticated senders can't make us buffer it.
-  if (config.bearerToken && !verifyBearerToken(header(req, "authorization"), config.bearerToken)) {
+  if (!verifyBearerToken(header(req, "authorization"), config.bearerToken)) {
     return respond(res, 401, { error: "invalid bearer token" });
   }
 
@@ -58,26 +58,28 @@ async function handle(
     return respond(res, 413, { error: `body exceeds ${config.maxBodyBytes} bytes` });
   }
 
-  if (config.hmacSecret && !verifyHmacSignature(header(req, config.signatureHeader), body, config.hmacSecret)) {
-    return respond(res, 401, { error: "invalid signature" });
+  // pganalyze keeps webhook-id the same across retries, so it ties log lines to its delivery log.
+  const event = `event ${header(req, "webhook-id") ?? "(no webhook-id)"}`;
+  const outcome = interpretEvent(body);
+  if (outcome.kind === "invalid") {
+    // A 4xx tells pganalyze not to retry a payload that will never parse.
+    logger.error(`Rejected ${event}: ${outcome.reason}`);
+    return respond(res, 400, { error: outcome.reason });
   }
-
-  const message = truncateSms(renderTemplate(config.template, parsePayload(body)), config.maxLength);
-  if (message.trim() === "") {
-    // SNS rejects empty messages; failing loudly beats silently dropping an alert.
-    logger.error("SMS_TEMPLATE rendered an empty message; nothing sent");
-    return respond(res, 422, { error: "SMS_TEMPLATE rendered an empty message for this payload" });
+  if (outcome.kind === "ignored") {
+    logger.info(`No SMS for ${event} of type ${outcome.eventType}`);
+    return respond(res, 200, { sent: 0, ignored: outcome.eventType });
   }
 
   const delivered = await Promise.all(
     config.targets.map((target) =>
-      sendSms(target, message).then(
+      sendSms(target, outcome.message).then(
         (messageId) => {
-          logger.info(`SMS to ${describe(target)} accepted by SNS as ${messageId}`);
+          logger.info(`SMS for ${event} to ${describe(target)} accepted by SNS as ${messageId}`);
           return true;
         },
         (reason: unknown) => {
-          logger.error(`SMS to ${describe(target)} failed:`, reason);
+          logger.error(`SMS for ${event} to ${describe(target)} failed:`, reason);
           return false;
         },
       ),
@@ -87,7 +89,7 @@ async function handle(
   const sent = delivered.filter(Boolean).length;
   const failed = delivered.length - sent;
   if (failed > 0) {
-    // A 5xx lets the sender retry, at the cost of repeat SMS to targets that did succeed.
+    // A 5xx makes pganalyze retry, at the cost of repeat SMS to targets that did succeed.
     return respond(res, 502, { error: "failed to send SMS", sent, failed });
   }
   return respond(res, 200, { sent });

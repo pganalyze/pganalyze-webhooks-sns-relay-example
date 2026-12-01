@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
 import { request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { loadConfig, type SmsTarget } from "../src/config.ts";
 import { createWebhookServer, type Logger, type SendSms } from "../src/server.ts";
+import { pganalyzeEvent } from "./fixtures.ts";
 
 const silent: Logger = { info: () => {}, error: () => {} };
+const auth = { authorization: "Bearer s3cret" };
+const triggered = JSON.stringify(pganalyzeEvent("issue.triggered"));
+const expectedSms = "Slow queries on prod-db\nhttps://app.pganalyze.com/databases/678/checks/queries/slowness/12345";
 
 interface Sent {
   target: SmsTarget;
@@ -14,20 +17,17 @@ interface Sent {
 }
 
 async function startServer(env: NodeJS.ProcessEnv, sendSms: SendSms) {
-  const server = createWebhookServer(loadConfig({ PORT: "0", ...env }), sendSms, silent);
+  const server = createWebhookServer(
+    loadConfig({ PORT: "0", WEBHOOK_BEARER_TOKEN: "s3cret", ...env }),
+    sendSms,
+    silent,
+  );
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;
   return { server, baseUrl: `http://127.0.0.1:${port}` };
 }
 
-function recordingSender(sent: Sent[]): SendSms {
-  return async (target, message) => {
-    sent.push({ target, message });
-    return `msg-${sent.length}`;
-  };
-}
-
-describe("webhook server with a bearer token", () => {
+describe("webhook server", () => {
   const sent: Sent[] = [];
   let baseUrl: string;
   let close: () => void;
@@ -35,12 +35,14 @@ describe("webhook server with a bearer token", () => {
   before(async () => {
     const started = await startServer(
       {
-        WEBHOOK_BEARER_TOKEN: "s3cret",
-        SMS_PHONE_NUMBERS: "+14155550123,+442071838750",
-        SMS_TEMPLATE: "{{severity}}: {{message}}",
-        MAX_BODY_BYTES: "1024",
+        SMS_PHONE_NUMBERS: "+14155550123",
+        SNS_TOPIC_ARN: "arn:aws:sns:us-east-1:123456789012:alerts",
+        MAX_BODY_BYTES: "4096",
       },
-      recordingSender(sent),
+      async (target, message) => {
+        sent.push({ target, message });
+        return `msg-${sent.length}`;
+      },
     );
     baseUrl = started.baseUrl;
     close = () => started.server.close();
@@ -50,38 +52,51 @@ describe("webhook server with a bearer token", () => {
     sent.length = 0;
   });
 
-  const post = (body: string, headers: Record<string, string> = { authorization: "Bearer s3cret" }) =>
+  const post = (body: string, headers: Record<string, string> = auth) =>
     fetch(`${baseUrl}/webhook`, { method: "POST", body, headers });
 
-  it("relays the rendered message to every phone number", async () => {
-    const res = await post(JSON.stringify({ severity: "critical", message: "db-1 is down" }));
+  it("texts the issue description and link to every target", async () => {
+    const res = await post(triggered);
     assert.equal(res.status, 200);
     assert.deepEqual(await res.json(), { sent: 2 });
     assert.deepEqual(sent, [
-      { target: { phoneNumber: "+14155550123" }, message: "critical: db-1 is down" },
-      { target: { phoneNumber: "+442071838750" }, message: "critical: db-1 is down" },
+      { target: { phoneNumber: "+14155550123" }, message: expectedSms },
+      { target: { topicArn: "arn:aws:sns:us-east-1:123456789012:alerts" }, message: expectedSms },
     ]);
   });
 
-  it("ignores query strings when matching the path", async () => {
-    const res = await fetch(`${baseUrl}/webhook?source=test`, {
-      method: "POST",
-      body: '{"severity":"info","message":"hi"}',
-      headers: { authorization: "Bearer s3cret" },
-    });
+  it("acknowledges non-alerting events without texting", async () => {
+    const res = await post(JSON.stringify(pganalyzeEvent("issue.resolved")));
     assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { sent: 0, ignored: "issue.resolved" });
+    assert.deepEqual(sent, []);
   });
 
-  it("rejects a missing or wrong token without sending", async () => {
-    assert.equal((await post("{}", {})).status, 401);
-    assert.equal((await post("{}", { authorization: "Bearer nope" })).status, 401);
+  it("passes pganalyze's test ping only with the right token", async () => {
+    const ping = JSON.stringify({ type: "ping" });
+    assert.equal((await post(ping)).status, 200);
+    assert.equal((await post(ping, { authorization: "Bearer nope" })).status, 401);
+    assert.deepEqual(sent, []);
+  });
+
+  it("rejects a missing or wrong token without texting", async () => {
+    assert.equal((await post(triggered, {})).status, 401);
+    assert.equal((await post(triggered, { authorization: "Bearer nope" })).status, 401);
+    assert.deepEqual(sent, []);
+  });
+
+  it("answers 400 for payloads it can't text, so pganalyze doesn't retry", async () => {
+    const res = await post(JSON.stringify({ type: "issue.triggered", data: {} }));
+    assert.equal(res.status, 400);
+    assert.deepEqual(await res.json(), { error: "missing data.issue.description" });
+    assert.equal((await post("not json")).status, 400);
     assert.deepEqual(sent, []);
   });
 
   it("rejects bodies over MAX_BODY_BYTES", async () => {
     // fetch() aborts the upload when the server answers early and closes, so use a raw request.
     const status = await new Promise<number | undefined>((resolve, reject) => {
-      const req = request(`${baseUrl}/webhook`, { method: "POST", headers: { authorization: "Bearer s3cret" } });
+      const req = request(`${baseUrl}/webhook`, { method: "POST", headers: auth });
       req.on("response", (res) => {
         res.resume();
         resolve(res.statusCode);
@@ -93,10 +108,9 @@ describe("webhook server with a bearer token", () => {
     assert.deepEqual(sent, []);
   });
 
-  it("still sends when only some template fields are missing", async () => {
-    const res = await post('{"message":"no severity"}');
+  it("ignores query strings when matching the path", async () => {
+    const res = await fetch(`${baseUrl}/webhook?source=test`, { method: "POST", body: triggered, headers: auth });
     assert.equal(res.status, 200);
-    assert.equal(sent[0]?.message, ": no severity");
   });
 
   it("only accepts POST on the webhook path", async () => {
@@ -111,61 +125,11 @@ describe("webhook server with a bearer token", () => {
   });
 });
 
-describe("webhook server with an HMAC secret", () => {
-  const sent: Sent[] = [];
-  let baseUrl: string;
-  let close: () => void;
-
-  before(async () => {
-    const started = await startServer(
-      {
-        WEBHOOK_HMAC_SECRET: "hmac-key",
-        WEBHOOK_SIGNATURE_HEADER: "X-Signature",
-        SNS_TOPIC_ARN: "arn:aws:sns:us-east-1:123456789012:alerts",
-        SMS_TEMPLATE: "{{text}}",
-      },
-      recordingSender(sent),
-    );
-    baseUrl = started.baseUrl;
-    close = () => started.server.close();
-  });
-  after(() => close());
-  beforeEach(() => {
-    sent.length = 0;
-  });
-
-  const sign = (body: string) => `sha256=${createHmac("sha256", "hmac-key").update(body).digest("hex")}`;
-  const post = (body: string, signature: string) =>
-    fetch(`${baseUrl}/webhook`, { method: "POST", body, headers: { "x-signature": signature } });
-
-  it("relays a correctly signed payload to the topic", async () => {
-    const body = '{"text":"backup failed"}';
-    const res = await post(body, sign(body));
-    assert.equal(res.status, 200);
-    assert.deepEqual(sent, [
-      { target: { topicArn: "arn:aws:sns:us-east-1:123456789012:alerts" }, message: "backup failed" },
-    ]);
-  });
-
-  it("rejects a signature over a different body", async () => {
-    const res = await post('{"text":"tampered"}', sign('{"text":"backup failed"}'));
-    assert.equal(res.status, 401);
-    assert.deepEqual(sent, []);
-  });
-
-  it("answers 422 instead of sending an empty SMS", async () => {
-    const body = '{"other":"field"}';
-    const res = await post(body, sign(body));
-    assert.equal(res.status, 422);
-    assert.deepEqual(sent, []);
-  });
-});
-
 describe("webhook server when SNS fails", () => {
-  it("answers 502 so the sender retries, after attempting every target", async () => {
+  it("answers 502 so pganalyze retries, after attempting every target", async () => {
     const attempted: string[] = [];
     const { server, baseUrl } = await startServer(
-      { WEBHOOK_BEARER_TOKEN: "t", SMS_PHONE_NUMBERS: "+14155550123,+14155550124" },
+      { SMS_PHONE_NUMBERS: "+14155550123,+14155550124" },
       async (target, _message) => {
         const number = "phoneNumber" in target ? target.phoneNumber : target.topicArn;
         attempted.push(number);
@@ -174,11 +138,7 @@ describe("webhook server when SNS fails", () => {
       },
     );
     try {
-      const res = await fetch(`${baseUrl}/webhook`, {
-        method: "POST",
-        body: "{}",
-        headers: { authorization: "Bearer t" },
-      });
+      const res = await fetch(`${baseUrl}/webhook`, { method: "POST", body: triggered, headers: auth });
       assert.equal(res.status, 502);
       assert.deepEqual(await res.json(), { error: "failed to send SMS", sent: 1, failed: 1 });
       assert.deepEqual(attempted, ["+14155550123", "+14155550124"]);

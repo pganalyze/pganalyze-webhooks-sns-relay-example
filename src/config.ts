@@ -7,12 +7,8 @@ export interface Config {
   port: number;
   webhookPath: string;
   maxBodyBytes: number;
-  bearerToken?: string;
-  hmacSecret?: string;
-  signatureHeader: string;
+  bearerToken: string;
   targets: SmsTarget[];
-  template: string;
-  maxLength: number;
   smsType: SmsType;
   senderId?: string;
   originationNumber?: string;
@@ -27,9 +23,6 @@ export class ConfigError extends Error {
     this.problems = problems;
   }
 }
-
-// SNS caps a single SMS publish at 1600 bytes, split into segments as needed.
-export const SNS_SMS_MAX_BYTES = 1600;
 
 const E164 = /^\+[1-9]\d{1,14}$/;
 const SNS_TOPIC_ARN = /^arn:aws[\w-]*:sns:[\w-]+:\d{12}:[\w-]+$/;
@@ -52,10 +45,9 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
   };
 
   const bearerToken = get("WEBHOOK_BEARER_TOKEN");
-  const hmacSecret = get("WEBHOOK_HMAC_SECRET");
-  if (!bearerToken && !hmacSecret) {
+  if (!bearerToken) {
     // Without authentication anyone who finds the URL can send SMS at your expense.
-    problems.push("set WEBHOOK_BEARER_TOKEN and/or WEBHOOK_HMAC_SECRET");
+    problems.push("WEBHOOK_BEARER_TOKEN is required");
   }
 
   const phoneNumbers = (get("SMS_PHONE_NUMBERS") ?? "")
@@ -84,25 +76,22 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     problems.push(`SMS_TYPE must be one of ${SMS_TYPES.join(", ")}, got "${smsType}"`);
   }
 
-  const config: Config = {
+  const port = integer("PORT", 8080, 0, 65535);
+  const maxBodyBytes = integer("MAX_BODY_BYTES", 256 * 1024, 1, 10 * 1024 * 1024);
+
+  if (problems.length > 0 || !bearerToken) throw new ConfigError(problems);
+  return {
     host: get("HOST") ?? "0.0.0.0",
-    port: integer("PORT", 8080, 0, 65535),
+    port,
     webhookPath,
-    maxBodyBytes: integer("MAX_BODY_BYTES", 256 * 1024, 1, 10 * 1024 * 1024),
+    maxBodyBytes,
     bearerToken,
-    hmacSecret,
-    signatureHeader: (get("WEBHOOK_SIGNATURE_HEADER") ?? "x-hub-signature-256").toLowerCase(),
     targets: [
       ...phoneNumbers.map((phoneNumber) => ({ phoneNumber })),
       ...(topicArn ? [{ topicArn }] : []),
     ],
-    template: get("SMS_TEMPLATE") ?? "Webhook event: {{.}}",
-    maxLength: integer("SMS_MAX_LENGTH", 160, 10, SNS_SMS_MAX_BYTES),
     smsType: smsType as SmsType,
     senderId: get("SMS_SENDER_ID"),
     originationNumber: get("SMS_ORIGINATION_NUMBER"),
   };
-
-  if (problems.length > 0) throw new ConfigError(problems);
-  return config;
 }

@@ -16,15 +16,17 @@ function problemsFor(env: NodeJS.ProcessEnv): string[] {
 
 describe("loadConfig", () => {
   it("applies defaults", () => {
-    const config = loadConfig(minimal);
-    assert.equal(config.host, "0.0.0.0");
-    assert.equal(config.port, 8080);
-    assert.equal(config.webhookPath, "/webhook");
-    assert.equal(config.signatureHeader, "x-hub-signature-256");
-    assert.equal(config.template, "Webhook event: {{.}}");
-    assert.equal(config.maxLength, 160);
-    assert.equal(config.smsType, "Transactional");
-    assert.deepEqual(config.targets, [{ phoneNumber: "+14155550123" }]);
+    assert.deepEqual(loadConfig(minimal), {
+      host: "0.0.0.0",
+      port: 8080,
+      webhookPath: "/webhook",
+      maxBodyBytes: 262144,
+      bearerToken: "token",
+      targets: [{ phoneNumber: "+14155550123" }],
+      smsType: "Transactional",
+      senderId: undefined,
+      originationNumber: undefined,
+    });
   });
 
   it("collects phone numbers and a topic as targets", () => {
@@ -42,23 +44,20 @@ describe("loadConfig", () => {
 
   it("accepts a topic without phone numbers", () => {
     const config = loadConfig({
-      WEBHOOK_HMAC_SECRET: "secret",
+      WEBHOOK_BEARER_TOKEN: "token",
       SNS_TOPIC_ARN: "arn:aws:sns:us-east-1:123456789012:alerts",
     });
     assert.deepEqual(config.targets, [{ topicArn: "arn:aws:sns:us-east-1:123456789012:alerts" }]);
   });
 
-  it("lowercases the signature header name to match Node's header keys", () => {
-    assert.equal(loadConfig({ ...minimal, WEBHOOK_SIGNATURE_HEADER: "X-Signature" }).signatureHeader, "x-signature");
-  });
-
   it("treats blank values as unset", () => {
-    assert.equal(loadConfig({ ...minimal, PORT: "  ", SMS_TEMPLATE: "" }).port, 8080);
+    assert.equal(loadConfig({ ...minimal, PORT: "  " }).port, 8080);
+    assert.deepEqual(problemsFor({ ...minimal, WEBHOOK_BEARER_TOKEN: " " }), ["WEBHOOK_BEARER_TOKEN is required"]);
   });
 
-  it("requires authentication and a target", () => {
+  it("requires a bearer token and a target", () => {
     assert.deepEqual(problemsFor({}), [
-      "set WEBHOOK_BEARER_TOKEN and/or WEBHOOK_HMAC_SECRET",
+      "WEBHOOK_BEARER_TOKEN is required",
       "set SMS_PHONE_NUMBERS and/or SNS_TOPIC_ARN",
     ]);
   });
@@ -71,7 +70,7 @@ describe("loadConfig", () => {
       WEBHOOK_PATH: "webhook",
       SMS_TYPE: "transactional",
       PORT: "80a",
-      SMS_MAX_LENGTH: "5000",
+      MAX_BODY_BYTES: "0",
     });
     assert.deepEqual(problems, [
       'SMS_PHONE_NUMBERS entry "4155550123" is not an E.164 number like +14155550123',
@@ -79,7 +78,7 @@ describe("loadConfig", () => {
       'WEBHOOK_PATH must start with "/", got "webhook"',
       'SMS_TYPE must be one of Transactional, Promotional, got "transactional"',
       'PORT must be an integer from 0 to 65535, got "80a"',
-      'SMS_MAX_LENGTH must be an integer from 10 to 1600, got "5000"',
+      'MAX_BODY_BYTES must be an integer from 1 to 10485760, got "0"',
     ]);
   });
 });

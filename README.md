@@ -1,8 +1,13 @@
 # webhook-sms-relay
 
-A small HTTP server that receives webhooks and sends each one as an SMS alert
-through Amazon SNS, either directly to phone numbers, to an SNS topic with SMS
-subscribers, or both.
+Receives [pganalyze webhook](https://pganalyze.com/docs/checks/webhooks) events
+and texts the issue's description and a link to it through Amazon SNS, either
+directly to phone numbers, to an SNS topic with SMS subscribers, or both:
+
+```
+Slow queries on prod-db
+https://app.pganalyze.com/databases/678/checks/queries/slowness/12345
+```
 
 Requires Node.js 22.18 or newer, which runs the TypeScript sources directly.
 
@@ -11,9 +16,21 @@ npm install
 AWS_REGION=us-east-1 \
 WEBHOOK_BEARER_TOKEN=change-me \
 SMS_PHONE_NUMBERS=+14155550123 \
-SMS_TEMPLATE='[{{severity}}] {{summary}}' \
 npm start
 ```
+
+## Which events send an SMS
+
+| Event | SMS |
+| --- | --- |
+| `issue.triggered`, `issue.escalated`, `issue.reopened` | Yes |
+| `issue.downgraded`, `issue.acknowledged`, `issue.resolved` | No |
+| `ping` (sent by "Test and Add") | No |
+
+The message has no event type in it, so it only goes out for events that need
+attention. Other events still need a valid token and get a 200 response.
+Which issues and severities reach the webhook is set by your pganalyze alert
+rules.
 
 ## Configuration
 
@@ -22,13 +39,9 @@ startup and lists every problem before exiting.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `WEBHOOK_BEARER_TOKEN` | | Require `Authorization: Bearer <token>` on every request. |
-| `WEBHOOK_HMAC_SECRET` | | Require a hex HMAC-SHA256 signature of the raw body, with or without a `sha256=` prefix. |
-| `WEBHOOK_SIGNATURE_HEADER` | `X-Hub-Signature-256` | Header that carries the HMAC signature. |
+| `WEBHOOK_BEARER_TOKEN` | required | Every request must send `Authorization: Bearer <token>`. |
 | `SMS_PHONE_NUMBERS` | | Comma-separated E.164 numbers to text directly, e.g. `+14155550123,+442071838750`. |
 | `SNS_TOPIC_ARN` | | SNS topic to publish to; its SMS subscribers receive the alert. |
-| `SMS_TEMPLATE` | `Webhook event: {{.}}` | Message template; see below. |
-| `SMS_MAX_LENGTH` | `160` | Truncate longer messages (10–1600 characters). 160 GSM-7 characters fit one SMS segment. |
 | `SMS_TYPE` | `Transactional` | `Transactional` (delivery-optimized) or `Promotional` (cost-optimized). |
 | `SMS_SENDER_ID` | | Alphanumeric sender ID, in countries that support it. |
 | `SMS_ORIGINATION_NUMBER` | | Origination number or toll-free number to send from. |
@@ -37,51 +50,50 @@ startup and lists every problem before exiting.
 | `PORT` | `8080` | Port to listen on. |
 | `MAX_BODY_BYTES` | `262144` | Larger requests are rejected with 413. |
 
-At least one of `WEBHOOK_BEARER_TOKEN` and `WEBHOOK_HMAC_SECRET` is required, so
-that nobody else can send SMS through your account. If both are set, a request
-must pass both checks. At least one of `SMS_PHONE_NUMBERS` and `SNS_TOPIC_ARN` is
-required.
+At least one of `SMS_PHONE_NUMBERS` and `SNS_TOPIC_ARN` is required.
 
 AWS credentials and region come from the SDK's standard sources: `AWS_REGION`,
 `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `AWS_PROFILE`, or an instance, task or
 pod role.
 
-### Message templates
+## pganalyze setup
 
-`{{path}}` placeholders are filled from the JSON payload. Use dots for nested
-fields and array indexes (`{{alert.labels.instance}}`, `{{items.0.name}}`), and
-`{{.}}` for the whole payload. Missing fields render as empty text, and objects
-render as compact JSON. Bodies that aren't JSON are available only through
-`{{.}}`, as raw text.
+pganalyze only delivers to HTTPS URLs that resolve to a public address. This
+server speaks plain HTTP, so run it behind a load balancer or reverse proxy that
+terminates TLS.
 
-If a payload renders to an empty message, the server answers 422 and sends
-nothing.
+In pganalyze's Webhooks panel, add a webhook with:
+
+- **URL**: the public HTTPS URL that routes to `WEBHOOK_PATH`, e.g.
+  `https://alerts.example.com/webhook`
+- **Request header**: `Authorization` with value `Bearer <WEBHOOK_BEARER_TOKEN>`
+
+"Test and Add" sends a `ping`, which passes once the token matches. Then add
+the webhook as a destination on the alert rules that should page by SMS.
 
 ## Responses
 
 | Status | Meaning |
 | --- | --- |
-| 200 | SNS accepted the SMS for every target. Body: `{"sent": n}`. |
-| 401 | Missing or invalid bearer token or signature. |
+| 200 | SNS accepted the SMS for every target (`{"sent": n}`), or the event doesn't send one (`{"sent": 0, "ignored": "<type>"}`). |
+| 400 | The body isn't JSON, or an alerting event has no `data.issue.description`. pganalyze doesn't retry these. |
+| 401 | Missing or wrong bearer token. |
 | 404 / 405 | Wrong path, or not a `POST`. |
 | 413 | Body larger than `MAX_BODY_BYTES`. |
-| 422 | The template rendered an empty message. |
-| 502 | SNS rejected at least one publish. Senders that retry on 5xx resend to every target, including those that already received the SMS. |
+| 502 | SNS rejected at least one publish. pganalyze retries, up to 7 attempts over about 4 hours, and each retry texts every target again, including those that already received the SMS. |
 
 `GET /healthz` answers 200 without authentication, for load balancer and
 container health checks.
 
+Log lines include pganalyze's `webhook-id` header, which matches the event in
+pganalyze's delivery log.
+
 ## Testing a request
 
 ```sh
-body='{"severity":"critical","summary":"replication lag on db-1"}'
-
-# Bearer token
-curl -X POST localhost:8080/webhook -H 'Authorization: Bearer change-me' --data-binary "$body"
-
-# HMAC signature
-sig=$(printf '%s' "$body" | openssl dgst -sha256 -hmac "$WEBHOOK_HMAC_SECRET" | sed 's/.* //')
-curl -X POST localhost:8080/webhook -H "X-Hub-Signature-256: sha256=$sig" --data-binary "$body"
+curl -X POST localhost:8080/webhook \
+  -H 'Authorization: Bearer change-me' \
+  --data-binary '{"type":"issue.triggered","data":{"issue":{"description":"Slow queries on prod-db","url":"https://app.pganalyze.com/databases/678/checks/queries/slowness/12345"}}}'
 ```
 
 ## AWS setup
