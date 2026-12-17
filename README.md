@@ -82,7 +82,7 @@ so update `WEBHOOK_SIGNING_SECRET` within that window.
 | Status | Meaning |
 | --- | --- |
 | 200 | SNS accepted the SMS for every target (`{"sent": n}`), or the event doesn't send one (`{"sent": 0, "ignored": "<type>"}`). |
-| 400 | The body isn't JSON, or an alerting event has no `data.issue.description`. pganalyze doesn't retry these. |
+| 400 | The body isn't JSON, or an alerting event has no `data.issue.description`. The error is the parser's or runtime's message. pganalyze doesn't retry these. |
 | 401 | Missing or invalid signature, or a `webhook-timestamp` more than 5 minutes off. |
 | 404 / 405 | Wrong path, or not a `POST`. |
 | 413 | Body larger than `MAX_BODY_BYTES`. |

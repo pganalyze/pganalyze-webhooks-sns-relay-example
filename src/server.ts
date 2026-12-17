@@ -45,14 +45,11 @@ async function handle(
     return respond(res, 405, { error: "method not allowed" });
   }
 
-  // The signature covers the body, so it can only be checked after reading the
-  // body; MAX_BODY_BYTES caps what an unsigned request can make us buffer.
   let body: Buffer;
   try {
     body = await readBody(req, config.maxBodyBytes);
   } catch (error) {
     if (!(error instanceof PayloadTooLargeError)) throw error;
-    // The rest of the upload is still in flight; closing stops us reading it.
     res.setHeader("connection", "close");
     return respond(res, 413, {
       error: `body exceeds ${config.maxBodyBytes} bytes`
@@ -60,25 +57,22 @@ async function handle(
   }
 
   try {
-    // Node joins repeated headers other than set-cookie into one string, and
-    // verify() treats absent ones as missing.
     webhook.verify(
       body, req.headers as Record<string, string>, { jsonParse: false }
     );
   } catch (error) {
     if (!(error instanceof WebhookVerificationError)) throw error;
-    // pganalyze's delivery log shows this, which tells a stale clock from a wrong secret.
+    // pganalyze's delivery log shows the error
     return respond(res, 401, {
       error: `invalid webhook signature: ${error.message}`
     });
   }
 
   const outcome = interpretEvent(body);
-  // pganalyze keeps webhook-id the same across retries, so it ties log lines to its delivery log.
   const event = `event ${header(req, "webhook-id")}`;
 
   if (outcome.kind === "invalid") {
-    // A 4xx tells pganalyze not to retry a payload that will never parse.
+    // A 4xx tells pganalyze not to retry
     logger.error(`Rejected ${event}: ${outcome.reason}`);
     return respond(res, 400, { error: outcome.reason });
   }
