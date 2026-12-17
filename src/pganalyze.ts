@@ -3,7 +3,9 @@
 // Events that mean an issue needs attention. The rest (downgraded,
 // acknowledged, resolved, and the ping sent by "Test and Add") would read like
 // a new alert in an SMS that carries only the description and link.
-const ALERTING_EVENTS: ReadonlySet<string> = new Set(["issue.triggered", "issue.escalated", "issue.reopened"]);
+const ALERTING_EVENTS: ReadonlySet<string> = new Set([
+  "issue.triggered", "issue.escalated", "issue.reopened"
+]);
 
 // SNS rejects SMS publishes over 1600 bytes.
 const SNS_SMS_MAX_BYTES = 1600;

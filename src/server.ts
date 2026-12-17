@@ -54,53 +54,66 @@ async function handle(
     if (!(error instanceof PayloadTooLargeError)) throw error;
     // The rest of the upload is still in flight; closing stops us reading it.
     res.setHeader("connection", "close");
-    return respond(res, 413, { error: `body exceeds ${config.maxBodyBytes} bytes` });
+    return respond(res, 413, {
+      error: `body exceeds ${config.maxBodyBytes} bytes`
+    });
   }
 
   try {
     // Node joins repeated headers other than set-cookie into one string, and
     // verify() treats absent ones as missing.
-    webhook.verify(body, req.headers as Record<string, string>, { jsonParse: false });
+    webhook.verify(
+      body, req.headers as Record<string, string>, { jsonParse: false }
+    );
   } catch (error) {
     if (!(error instanceof WebhookVerificationError)) throw error;
     // pganalyze's delivery log shows this, which tells a stale clock from a wrong secret.
-    return respond(res, 401, { error: `invalid webhook signature: ${error.message}` });
+    return respond(res, 401, {
+      error: `invalid webhook signature: ${error.message}`
+    });
   }
 
+  const outcome = interpretEvent(body);
   // pganalyze keeps webhook-id the same across retries, so it ties log lines to its delivery log.
   const event = `event ${header(req, "webhook-id")}`;
-  const outcome = interpretEvent(body);
+
   if (outcome.kind === "invalid") {
     // A 4xx tells pganalyze not to retry a payload that will never parse.
     logger.error(`Rejected ${event}: ${outcome.reason}`);
     return respond(res, 400, { error: outcome.reason });
   }
+
   if (outcome.kind === "ignored") {
     logger.info(`No SMS for ${event} of type ${outcome.eventType}`);
     return respond(res, 200, { sent: 0, ignored: outcome.eventType });
   }
 
   const delivered = await Promise.all(
-    config.targets.map((target) =>
-      sendSms(target, outcome.message).then(
+    config.targets.map((target) => {
+      const msg = `SMS for ${event} to ${describe(target)}`;
+      return sendSms(target, outcome.message).then(
         (messageId) => {
-          logger.info(`SMS for ${event} to ${describe(target)} accepted by SNS as ${messageId}`);
+          logger.info(`${msg} accepted by SNS as ${messageId}`);
           return true;
         },
         (reason: unknown) => {
-          logger.error(`SMS for ${event} to ${describe(target)} failed:`, reason);
+          logger.error(`${msg} failed:`, reason);
           return false;
         },
-      ),
-    ),
+      );
+    }),
   );
 
   const sent = delivered.filter(Boolean).length;
   const failed = delivered.length - sent;
   if (failed > 0) {
-    // A 5xx makes pganalyze retry, at the cost of repeat SMS to targets that did succeed.
-    return respond(res, 502, { error: "failed to send SMS", sent, failed });
+    // A 5xx makes pganalyze retry, at the cost of repeat
+    // SMS to targets that did succeed.
+    return respond(res, 502, {
+      error: "failed to send SMS", sent, failed
+    });
   }
+
   return respond(res, 200, { sent });
 }
 
